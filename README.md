@@ -1,3 +1,7 @@
+# Witty Diagnosis Agent
+
+简体中文 | [English](./README_EN.md)
+
 <div align="center">
   <img src="docs/assets/witty-diagnosis-agent_logo.png" alt="Witty Diagnosis Agent Logo" width="600" />
 </div>
