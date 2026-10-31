@@ -18,6 +18,7 @@ export const xuanyuan: AgentDefinition = {
     question: "allow",
     external_directory: "allow",
     report_visualization: "allow",
+    nuwa_approval: "allow",
   },
   color: "#2196F3",
 }

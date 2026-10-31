@@ -37,6 +37,7 @@ analyze_farm.py — 希捷 FARM (ATA/SATA) 日志:多盘健康分析(8 类故障
 """
 
 import argparse
+from repair_plan import assess_model, build_repair_plan, verify_repair
 import json
 import os
 import re
@@ -457,16 +458,7 @@ def component_degraded_heads(m):
     逐头满足以下任一即判该头组件退化 —— (a) Velocity Observer > VELOBS_WARN;
     (b) 该头 DOS Write Count Threshold 非0,且 DOS Write Refresh Count > DOS_THRESH_MULT × Threshold。
     返回退化磁头下标列表;磁盘级占比由调用方(classify)按此结果 ÷ 总头数计算。"""
-    n = m["heads"]
-    bad = []
-    for i in range(n):
-        v = m["h_velobs"][i]
-        velobs_bad = v is not None and v > VELOBS_WARN
-        t, r = m["h_dos_thresh"][i], m["h_dos_refresh"][i]
-        dos_bad = t not in (None, 0) and r is not None and r > DOS_THRESH_MULT * t
-        if velobs_bad or dos_bad:
-            bad.append(i)
-    return bad
+    return assess_model(m)["degraded_heads"]
 
 
 # --------------------------------------------------------------------------- 冷存储根因定界(R 码)
@@ -977,16 +969,9 @@ def categorize(m):
 
 ACTION_COMPONENT_SCRAP = "不建议修复,建议备份数据后报废更换硬盘。"
 ACTION_COMPONENT_DEPOP = (
-    "1.建议重新挂载硬盘:\n"
-    "# 按设备名卸载\n"
-    "umount /dev/sdx\n"
-    "# 重新挂载 mount,格式:mount 设备路径 挂载目录\n"
-    "mount /dev/sdx /mnt/data\n"
-    "2.建议将退化的磁头通过DEPOP隔离:\n"
-    "# 设备待机、磁头归位\n"
-    "seachest_power --standbyImmediate -d /dev/sdb\n"
-    "# 休眠锁磁头\n"
-    "seachest_power --sleepImmediate -d /dev/sdb")
+    "建议经确认后重新挂载并复检；必要时单独确认待机/休眠操作。"
+    "命令由磁盘诊断 Skill 随报告提供，确认 SN、设备和执行参数后交 Nuwa 执行。"
+    "待机/休眠不等于 DEPOP 磁头隔离，命令完成不等于物理退化修复。")
 
 
 def classify(m, cats, surf, chan, comp_bad, rc):
@@ -997,17 +982,22 @@ def classify(m, cats, surf, chan, comp_bad, rc):
     #   逐头:Velocity Observer > 200,或(DOS Write Count Threshold 非0 且
     #        DOS Write Refresh Count > 1000 × Threshold)→ 判该头"组件退化"
     #   盘级:退化磁头占比 ≥ 50% → 终态"损坏"(备份后报废换盘,固定文案)
-    #        退化磁头占比 <  50% → 终态"健康"(重新挂载 + DEPOP 隔离,固定文案)
+    #        0 < 退化磁头占比 < 50% 且覆盖完整 → 亚健康/退化，生成分阶段计划
     # 关键约束:
     #   1. 本规则**优先于/覆盖** R 码定界与所有 8 类部位层发现——即使同盘并存重分配/
-    #      候选扇区/不可恢复读/固件不可纠正错误,只要占比<50%,健康判定就仍是"健康",
-    #      处置仍是"重新挂载 + DEPOP 隔离",**不得**因这些现象升级为"损坏 / P1"。
+    #      候选扇区/不可恢复读/固件不可纠正错误，保留并发证据，不改写本规则占比。
+    #      缺失头不能当作正常；处置方案不代表运行时校验已通过。
     #   2. R 码(R1 磁头信号退化)仍作为并发根因描述保留在报告 R 码定界段,但
     #      "健康判定 / 故障模式 / 处置建议"三项一律取本规则输出。
     #   3. 决策路径必须在 rc["decisive"] 之前,避免 R1 抢先返回而绕过本规则。
     if comp_bad:
         ratio = len(comp_bad) / n if n else 0.0
         rcode_ctx = rc["rcode"] if rc["rcode"] not in ("-", "待定界") else "组件退化"
+        if assess_model(m)["status"] == "INSUFFICIENT_DATA":
+            return {"mode": "磁头退化证据不足:存在无法判定的磁头", "verdict": "证据不足", "severity": 1,
+                    "action": "补采完整逐头指标后重新诊断，不生成可执行修复计划。",
+                    "bad_heads": comp_bad, "active": active_cand, "rcode": rc["rcode"],
+                    "weight": 100 + len(comp_bad), "top_cat": "3 机械/马达/伺服", "det_rule": False}
         if ratio >= HEAD_DEGRADE_RATIO_CRIT:
             mode = "磁头/组件退化【确定性规则】:占比 %d/%d=%.0f%%≥50%% (并发 %s)" % (
                 len(comp_bad), n, ratio * 100, rcode_ctx)
@@ -1018,9 +1008,8 @@ def classify(m, cats, surf, chan, comp_bad, rc):
         else:
             mode = "磁头/组件退化【确定性规则】:占比 %d/%d=%.0f%%<50%% (并发 %s)" % (
                 len(comp_bad), n, ratio * 100, rcode_ctx)
-            # 注意:健康判定=健康,不受候选/URE/固件不可纠正错误影响(用户规则硬约束)
-            return {"mode": mode, "verdict": "健康", "severity": 0, "action": ACTION_COMPONENT_DEPOP,
-                    "bad_heads": comp_bad, "active": False, "rcode": rc["rcode"],
+            return {"mode": mode, "verdict": "亚健康/退化", "severity": 2, "action": ACTION_COMPONENT_DEPOP,
+                    "bad_heads": comp_bad, "active": active_cand, "rcode": rc["rcode"],
                     "weight": 100 + len(comp_bad), "top_cat": "3 机械/马达/伺服",
                     "det_rule": True, "det_ratio": ratio}
     # ========== 【HARD-LOCK 结束】以下为常规 R 码/8 类判定 ==========
@@ -1088,7 +1077,8 @@ def analyze_disk(g):
     rc = rcode_assess(m)
     summary = classify(m, cats, surf, chan, comp_bad, rc)
     return {"m": m, "cats": cats, "surf": surf, "chan": chan,
-            "fafh_med": fafh_med, "comp_bad": comp_bad, "rc": rc, "summary": summary}
+            "fafh_med": fafh_med, "comp_bad": comp_bad, "rc": rc, "summary": summary,
+            "repair_plan": build_repair_plan(m, g[g["use"]])}
 
 
 # --------------------------------------------------------------------------- render
@@ -1109,8 +1099,8 @@ def render(root, results):
         for r in det_disks:
             sm, mo = r["summary"], r["m"]
             ratio = sm.get("det_ratio", 0.0)
-            verdict = "**损坏**(≥50%)" if ratio >= HEAD_DEGRADE_RATIO_CRIT else "**健康**(<50%)"
-            action = "备份→报废换盘" if ratio >= HEAD_DEGRADE_RATIO_CRIT else "重新挂载 + DEPOP 隔离"
+            verdict = "**损坏**(≥50%)" if ratio >= HEAD_DEGRADE_RATIO_CRIT else "**亚健康/退化**(<50%)"
+            action = "备份→报废换盘" if ratio >= HEAD_DEGRADE_RATIO_CRIT else "重新挂载并复检；待机/休眠另行确认"
             L.append("| %s | %d | H%s | %.0f%% | %s | %s |" % (
                 mo["sn"], mo["heads"], ", H".join(map(str, sm["bad_heads"])),
                 ratio * 100, verdict, action))
@@ -1151,14 +1141,9 @@ def render(root, results):
                       ""]
             else:
                 L += ["> [!CAUTION]",
-                      "> **⛔ 用户确定性规则触发【健康判定 = 健康】**",
-                      "> 组件退化磁头 H%s,占比 %.0f%% < 50%%——按用户定义规则终态为**健康**,处置为"
-                      "**重新挂载 + DEPOP 隔离**。" % (", H".join(map(str, sm["bad_heads"])), ratio * 100),
-                      "> **硬约束**:**即使**同盘伴随 Realloc/Candidate/URE > 0、Pending Sector 高、"
-                      "固件不可纠正错误 > 0、SMART FAILED、XFS shutdown 等现象,agent **不得**将"
-                      "健康判定升级为损坏/退化/亚健康,不得改写处置为换盘/更换硬件/P1 Critical。"
-                      "候选扇区/URE/Pending 只能写入"
-                      "\"关键发现\"用于描述现象,**不参与**本规则的健康判定。",
+                      "> **⛔ 用户确定性规则触发【健康判定 = 亚健康/退化】**",
+                      "> 组件退化磁头 H%s,占比 %.0f%% < 50%%。" % (", H".join(map(str, sm["bad_heads"])), ratio * 100),
+                      "> 保留并发故障证据；是否可以执行修复由 Nuwa 实时预检决定。每种动作单独确认，待机/休眠不能宣称 DEPOP 完成。",
                       "> **处置固定文案**(逐字复制):",
                       "> ```",
                       "> " + ACTION_COMPONENT_DEPOP.replace("\n", "\n> "),
@@ -1239,6 +1224,19 @@ def render(root, results):
                   "退化进行中" if sm["active"] else "暂稳/无活跃坏道"),
               ("- 受影响磁头: H%s" % ", H".join(map(str, sm["bad_heads"])) if sm["bad_heads"] else "- 受影响磁头: 无(或未定位到头)"),
               "- 处理建议: %s" % sm["action"]]
+        if r.get("repair_plan"):
+            L += ["", "### Nuwa 修复计划（离线草稿，命令参数待绑定）", "",
+                  "以下 JSON 是诊断与执行的交接数据。由 Nuwa 只读预检后生成实际命令并请求确认；不能直接执行模板。",
+                  "", "```json", json.dumps({"repair_plan": r["repair_plan"]}, ensure_ascii=False, indent=2), "```"]
+        if r.get("repair_verification"):
+            verification = r["repair_verification"]
+            L += ["", "### 修复后复检", "",
+                  "- 执行计划: `%s`；结果: **%s**" % (verification["plan_id"], verification["status"]),
+                  "- 新日志采集时间: %s；证据: `%s`" % (verification["collected_at"], verification["evidence"]),
+                  "- 退化磁头数: %d → %d；比例: %.1f%% → %.1f%%" % (
+                      len(verification["before"]["degraded_heads"]), len(verification["after"]["degraded_heads"]),
+                      verification["before"]["degraded_head_ratio"] * 100, verification["after"]["degraded_head_ratio"] * 100),
+                  "- " + verification["note"]]
 
     L += ["", "> 说明:FARM 为磁盘内部单帧遥测,无 poh 时间序列;活跃度以'重分配候选数'近似,关联业务影响需结合主机内核日志(dmesg/messages)。",
           "> 数据源:JSON(openSeaChest,最全) 优先,TXT(华为 disktool,约40%字段) 兜底;TXT 来源的盘第2/7类及逐头明细会降级。",
@@ -1254,6 +1252,8 @@ def main():
     ap.add_argument("--source", choices=["auto", "json", "txt"], default="auto",
                     help="数据源选择:auto=json优先txt兜底(默认) / json / txt")
     ap.add_argument("--json", action="store_true", help="追加机器可读 JSON")
+    ap.add_argument("--repair-result", help="Nuwa solution Markdown 或其 Execution evidence JSON，用于前后复检")
+    ap.add_argument("--collected-at", help="本批新 FARM 的真实采集时间，含时区 ISO 格式；与 --repair-result 配套")
     args = ap.parse_args()
     try:
         sys.stdout.reconfigure(encoding="utf-8")
@@ -1265,12 +1265,31 @@ def main():
         print("错误:在 %s 未找到 FARM 日志(*_FARM_*.json / *_FARM_disktool_*.txt)" % args.path, file=sys.stderr)
         sys.exit(2)
     results = [analyze_disk(g) for g in disks]
+    if bool(args.repair_result) != bool(args.collected_at):
+        ap.error("--repair-result 与 --collected-at 必须同时提供")
+    if args.repair_result:
+        try:
+            with open(args.repair_result, encoding="utf-8") as source:
+                text = source.read()
+            try:
+                execution = json.loads(text)
+            except json.JSONDecodeError:
+                blocks = re.findall(r"```json\s*\n(.*?)\n```", text, re.S)
+                execution = json.loads(blocks[-1])  # nuwa_record appends authoritative evidence last
+            sn = execution["plan"]["source"]["context"]["diagnosis"]["disk_sn"]
+            matches = [r for r in results if r["m"]["sn"] == sn]
+            if len(matches) != 1:
+                raise ValueError("新日志必须唯一定位到执行对象 SN")
+            matches[0]["repair_verification"] = verify_repair(matches[0]["m"], matches[0]["repair_plan"]["diagnosis"]["evidence"], execution, args.collected_at)
+        except (KeyError, ValueError, IndexError, TypeError, OSError) as error:
+            ap.error(str(error))
     print(render(args.path, results))
     if args.json:
         print("\n<<<JSON>>>")
         print(json.dumps([{"domain": domain_of(r["summary"].get("rcode", "-"))[0],
                             "scope": domain_of(r["summary"].get("rcode", "-"))[1],
-                            "summary": r["summary"], "rcode": r["rc"], "model": r["m"]} for r in results],
+                            "summary": r["summary"], "rcode": r["rc"], "model": r["m"],
+                            "repair_plan": r["repair_plan"], "repair_verification": r.get("repair_verification")} for r in results],
                          ensure_ascii=False, indent=2, default=str))
 
 
