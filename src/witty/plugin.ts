@@ -4,7 +4,7 @@ import type { Hooks, PluginInput } from "@opencode-ai/plugin"
 
 import { loadWittyConfig } from "./config/load"
 import { AGENT_DEFINITIONS, OPTIONAL_AGENT_DEFINITIONS } from "./agents/definitions"
-import { applyAgentsToConfig, isWittyOwnedAgent } from "./agents/registry"
+import { applyAgentsToConfig } from "./agents/registry"
 import { createBuiltinMcps, isCaseSearchEnabled } from "./mcp"
 import { discoverSkills, exposeSkillsToOpenCode } from "./skills/discovery"
 import {
@@ -54,6 +54,37 @@ export async function createWittyHooks(input: PluginInput): Promise<Hooks> {
   // 会话内状态
   const sessionAgents = new Map<string, string>()
   const diagnosisSnapshots = new Map<string, DiagnosisContextSnapshot>()
+  let ownedAgents: ReadonlySet<string> = new Set()
+  const isWittyOwnedAgent = (name: string | undefined) => name !== undefined && ownedAgents.has(name)
+  async function languageAgentFor(sessionID: string): Promise<string | undefined> {
+    // 通常只需最近几条消息；跳过压缩摘要，避免每轮搬运整个诊断会话的工具输出。
+    for (let limit = 8; ; limit *= 2) {
+      const response = await input.client.session.messages({ path: { id: sessionID }, query: { limit } })
+      const messages = response.data ?? []
+      const info = [...messages].reverse().find(({ info }) =>
+        "agent" in info && info.agent && !("summary" in info && info.summary),
+      )?.info
+      if (info && "agent" in info) return info.agent
+      if (messages.length < limit) return undefined
+    }
+  }
+  async function isDiagnosisSession(sessionID: string): Promise<boolean> {
+    // system.transform 早于 chat.params；首次子调用、恢复会话都不能依赖内存映射。
+    // 每次读取真实消息和父链，避免缓存旧 agent 导致切换到无关 agent 后仍注入。
+    const visited = new Set<string>()
+    let current: string | undefined = sessionID
+    try {
+      while (current && !visited.has(current)) {
+        visited.add(current)
+        if (isWittyOwnedAgent(await languageAgentFor(current))) return true
+        current = (await input.client.session.get({ path: { id: current } })).data?.parentID
+      }
+    } catch (error) {
+      // 无法确认归属时不影响无关会话；不缓存失败，下次请求重新解析。
+      log("language-lock: 无法解析诊断会话归属", { sessionID, error: String(error) })
+    }
+    return false
+  }
 
   // 守护钩子（agent 名为裸名，直接匹配）
   const mdOnlyGuard = pluginConfig.guards.md_only
@@ -98,7 +129,7 @@ export async function createWittyHooks(input: PluginInput): Promise<Hooks> {
         : AGENT_DEFINITIONS
       log("plugin: 已知问题检索(神农)", { enabled: knownIssueEnabled })
 
-      applyAgentsToConfig({
+      ownedAgents = applyAgentsToConfig({
         target: config as { agent?: Record<string, never> },
         definitions,
         pluginConfig,
@@ -123,26 +154,21 @@ export async function createWittyHooks(input: PluginInput): Promise<Hooks> {
       trackDiagnosisArtifacts(diagnosisSnapshots, toolInput, reportDir)
     },
 
-    // 语言锁定第二道闸：往系统消息追加一条锁定指令，比提示词更靠后、更难被忽略，
-    // 覆盖“用户用另一种语言提问 / skill 是另一种语言”导致模型漂移的情况。
-    //
-    // 范围铁律：**只对本插件自己的 7 个 agent 生效**。这条指令自称“最高优先级·不可
-    // 覆盖”，落到其他插件的 agent 上会直接跟人家自己的指令对打，所以必须限定范围。
-    // 本钩子的入参没有 agent 字段，只有 sessionID，故复用 chat.message 维护的
-    // sessionID→agent 映射来判定归属（与 md-only 守护同一套机制）。
-    // sessionID 缺失时无法归因，按“不是本插件的”处理，不注入。
-    //
-    // 已知取舍：原生 task 委派出去的子代理（如内置 general）跑在自己的子会话里，
-    // agent 名不在本插件名单内，因此拿不到这道闸，仅靠各 agent 提示词里置顶的同一
-    // 指令兜底（prompt-loader）。覆盖子会话需按 parentID 追溯父会话，留待后续优化。
+    // 每次请求追加当前安装语言，覆盖本插件会话及通过 parentID 关联的后代。
+    // 委派的 general 继承语言；无关会话和外部占用的同名 agent 不受影响。
     "experimental.chat.system.transform": async (transformInput, transformOutput) => {
       const sessionID = transformInput.sessionID
       if (sessionID === undefined) return
-      if (!isWittyOwnedAgent(sessionAgents.get(sessionID))) return
+      if (!await isDiagnosisSession(sessionID)) return
       transformOutput.system.push(languageLockDirective(pluginConfig.output_language))
     },
 
-    "experimental.session.compacting": compactionPreserver,
+    "experimental.session.compacting": async (compactInput, compactOutput) => {
+      await compactionPreserver?.(compactInput, compactOutput)
+      if (await isDiagnosisSession(compactInput.sessionID)) {
+        compactOutput.context.push(languageLockDirective(pluginConfig.output_language))
+      }
+    },
 
     event: sessionNotifier,
   }

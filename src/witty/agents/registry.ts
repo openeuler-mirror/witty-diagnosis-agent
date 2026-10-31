@@ -50,27 +50,13 @@ export function buildAgentConfig(
 }
 
 /**
- * 记录本插件上一轮往 config.agent 注入过的 key（跨 config 钩子多次调用保持）。
- * config 钩子可能被多次触发；用它区分「这个 key 是 witty 自己注入的（可刷新）」
- * 与「这个 key 是其他插件/用户注册的（必须让位、绝不覆盖）」。
+ * 记录实际注入的配置对象，而非跨项目共享的名字。
+ * config 钩子重复触发时可刷新自己的对象；另一个项目中的同名配置仍必须让位。
  * 不往 config 里写任何私有标记，避免污染 OpenCode 的 agent schema。
  */
-const wittyInjectedKeys = new Set<string>()
+const wittyInjectedConfigs = new WeakSet<object>()
 
-/**
- * 该 agent 名是否确实由本插件注册。
- *
- * 判断依据是「名字属于本插件 **且** 本插件真的注入成功了」两个条件的合取：
- * applyAgentsToConfig 在同名 key 已被其他插件/用户占用时会让位（见上），
- * 此时 "fuxi" 这个名字跑的是别人的 agent，只查 WITTY_AGENT_NAMES 会误判成自己的。
- *
- * 供需要「仅对本插件 agent 生效」的钩子做范围限定，避免影响其他插件的 agent。
- */
-export function isWittyOwnedAgent(agentName: string | undefined): boolean {
-  if (agentName === undefined) return false
-  return WITTY_OWNED_KEYS.has(agentName) && wittyInjectedKeys.has(agentName)
-}
-
+/** 返回本次配置实际注册的 agent 名，供当前插件实例限定钩子作用范围。 */
 export function applyAgentsToConfig(args: {
   /** OpenCode 的 Config 对象（config 钩子入参），此处只关心 agent 表 */
   target: { agent?: Record<string, AgentConfig | undefined> }
@@ -79,10 +65,11 @@ export function applyAgentsToConfig(args: {
   promptContext: Omit<PromptContext, "language">
   /** 神农是否启用；透传给提示词加载器决定 {{KNOWN_ISSUE_*}} 片段是否注入 */
   knownIssueEnabled?: boolean
-}): void {
+}): ReadonlySet<string> {
   const { target, definitions, pluginConfig, promptContext, knownIssueEnabled } = args
   const language: OutputLanguage = pluginConfig.output_language
   const disabled = new Set(pluginConfig.disabled_agents.map((n) => n.toLowerCase()))
+  const owned = new Set<string>()
 
   target.agent ??= {}
   for (const definition of definitions) {
@@ -97,7 +84,7 @@ export function applyAgentsToConfig(args: {
     }
     // 该 key 已被占用，且不是本插件上一轮注入的 → 是其他插件/用户先注册的同名 agent，让位。
     const occupiedByOther =
-      target.agent[definition.name] !== undefined && !wittyInjectedKeys.has(definition.name)
+      target.agent[definition.name] !== undefined && !wittyInjectedConfigs.has(target.agent[definition.name]!)
     if (occupiedByOther) {
       log("registry: 同名 agent 已被其他来源占用，让位不覆盖", { agent: definition.name })
       continue
@@ -107,6 +94,8 @@ export function applyAgentsToConfig(args: {
       language,
       knownIssueEnabled,
     })
-    wittyInjectedKeys.add(definition.name)
+    wittyInjectedConfigs.add(target.agent[definition.name]!)
+    owned.add(definition.name)
   }
+  return owned
 }
