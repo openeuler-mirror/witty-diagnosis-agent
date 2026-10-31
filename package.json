@@ -40,6 +40,7 @@
     "typecheck": "tsc --noEmit",
     "test:skills": "tsx test/skills/exposure.test.ts && bash test/skills/sync-skills.test.sh",
     "test:cli": "tsx test/cli/install-xiaoo.test.ts",
+    "test:language": "node --import tsx --test test/language/language.test.ts",
     "build:schema": "tsx script/build-schema.ts"
   },
   "dependencies": {
