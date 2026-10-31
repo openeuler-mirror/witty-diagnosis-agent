@@ -192,7 +192,7 @@ def check_os_storage_errors(root_dir, extra_keywords=None, **kwargs):
         # Fallback to scanning all logs in the directory if specific ones aren't found
         files = find_files(root_dir, r".*\.log")
         
-    keywords = ["I/O error", "SCSI error", "buffer I/O error", "rejecting I/O", "xfs_force_shutdown", "EXT4-fs error", "disk error", "sector"]
+    keywords = ["I/O error", "SCSI error", "buffer I/O error", "rejecting I/O", "xfs_force_shutdown", "EXT4-fs error", "disk error", "sector", "Bad magic number in super-block", "Couldn't find valid filesystem superblock"]
     if extra_keywords:
         keywords.extend(extra_keywords)
     

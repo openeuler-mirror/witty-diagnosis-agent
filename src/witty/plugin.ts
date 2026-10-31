@@ -18,13 +18,15 @@ import { createReportVisualizationTool, createLightragTool } from "./tools"
 import { languageLockDirective } from "./shared/language-lock"
 import { resolveSkillsDir } from "./shared/paths"
 import { log } from "./shared/log"
+import { createNuwaExecutionGate, RELAY_HEADER } from "./guards/nuwa-execution-gate"
+import { createNuwaTools } from "./tools/nuwa"
 
 /**
  * 装配器：把各模块组合成 OpenCode Hooks。
  *
  * 子代理委派由 OpenCode 原生 task 工具负责（本插件不自建委派层）。插件只做：
  * agent 注册、技能暴露、诊断工具（report/lightrag）、若干守护钩子。
- * 会话内状态只有两张小表（agent 映射、诊断快照），私有于本闭包，
+ * 会话状态（agent 映射、诊断快照、女娲授权）私有于本闭包，
  * 不做跨会话/跨进程共享，也不向会话注入内部消息。
  */
 export async function createWittyHooks(input: PluginInput): Promise<Hooks> {
@@ -56,6 +58,22 @@ export async function createWittyHooks(input: PluginInput): Promise<Hooks> {
   const diagnosisSnapshots = new Map<string, DiagnosisContextSnapshot>()
   let ownedAgents: ReadonlySet<string> = new Set()
   const isWittyOwnedAgent = (name: string | undefined) => name !== undefined && ownedAgents.has(name)
+  const nuwaGate = createNuwaExecutionGate({
+    language: pluginConfig.output_language,
+    audit: (event, fields) => log(`nuwa-gate: ${event}`, fields),
+  })
+  async function agentFor(sessionID: string): Promise<string | undefined> {
+    const known = sessionAgents.get(sessionID)
+    if (known) return known
+    // Native task may not emit chat.message. Resolve from runtime messages, never from relay prose.
+    const response = await input.client.session.messages({ path: { id: sessionID } })
+    const agent = [...(response.data ?? [])].reverse().find(m => "agent" in m.info && m.info.agent)?.info
+    if (agent && "agent" in agent && typeof agent.agent === "string") {
+      sessionAgents.set(sessionID, agent.agent)
+      return agent.agent
+    }
+    return undefined
+  }
   async function languageAgentFor(sessionID: string): Promise<string | undefined> {
     // 通常只需最近几条消息；跳过压缩摘要，避免每轮搬运整个诊断会话的工具输出。
     for (let limit = 8; ; limit *= 2) {
@@ -85,6 +103,10 @@ export async function createWittyHooks(input: PluginInput): Promise<Hooks> {
     }
     return false
   }
+  const nuwaTools = createNuwaTools({
+    gate: nuwaGate, owns: isWittyOwnedAgent, agentFor,
+    parentFor: async sessionID => (await input.client.session.get({ path: { id: sessionID } })).data?.parentID,
+  })
 
   // 守护钩子（agent 名为裸名，直接匹配）
   const mdOnlyGuard = pluginConfig.guards.md_only
@@ -141,15 +163,50 @@ export async function createWittyHooks(input: PluginInput): Promise<Hooks> {
     tool: {
       ...createReportVisualizationTool(input),
       ...createLightragTool(),
+      ...nuwaTools,
     },
 
-    "chat.message": async (chatInput) => {
+    "chat.message": async (chatInput, chatOutput) => {
       if (chatInput.agent) sessionAgents.set(chatInput.sessionID, chatInput.agent)
+      const texts = chatOutput.parts.filter(p => p.type === "text")
+      nuwaGate.message(chatInput.sessionID, texts.map(p => p.text).join("\n"), texts.some(p => p.synthetic))
     },
 
-    "tool.execute.before": mdOnlyGuard,
+    "chat.params": async chatInput => {
+      sessionAgents.set(chatInput.sessionID, chatInput.agent)
+    },
+
+    "tool.execute.before": async (toolInput, toolOutput) => {
+      // Resolve only when this plugin actually owns Nuwa; leave same-name third-party agents alone.
+      if (isWittyOwnedAgent("nuwa")) {
+        const agent = await agentFor(toolInput.sessionID)
+        if (!agent) throw new Error("Cannot resolve tool session agent; retry after session context is available")
+        if (agent === "nuwa") nuwaGate.before(toolInput.sessionID, toolInput.callID, toolInput.tool, toolOutput.args)
+        if (agent === "xuanyuan" && isWittyOwnedAgent(agent)) {
+          if (toolInput.tool === "question") nuwaGate.questionBefore(toolInput.sessionID, toolInput.callID, toolOutput.args)
+          if (toolInput.tool === "task" && typeof toolOutput.args.task_id === "string"
+            && (toolOutput.args.subagent_type === "nuwa" || nuwaGate.has(toolOutput.args.task_id))) {
+            if (toolOutput.args.subagent_type !== "nuwa") throw new Error("Nuwa task_id cannot change agent")
+            if (typeof toolOutput.args.prompt !== "string" || !toolOutput.args.prompt.startsWith(RELAY_HEADER + "\n")) {
+              nuwaGate.interrupt(toolOutput.args.task_id)
+              throw new Error("Nuwa resume requires the user relay header and JSON")
+            }
+            // Information-only resumes before a plan exists stay locked and require the relay header.
+            if (nuwaGate.has(toolOutput.args.task_id)) nuwaGate.resume(toolInput.sessionID, toolOutput.args.task_id, toolOutput.args.prompt)
+          }
+        }
+        if (toolInput.tool === "task" && nuwaGate.has(toolOutput.args.task_id) && agent !== "xuanyuan") throw new Error("Only Xuanyuan can resume Nuwa")
+      }
+      await mdOnlyGuard?.(toolInput, toolOutput)
+    },
 
     "tool.execute.after": async (toolInput, toolOutput) => {
+      nuwaGate.after(toolInput.sessionID, toolInput.callID, toolOutput.output, toolOutput.metadata ?? {})
+      if (toolInput.tool === "question") nuwaGate.questionAfter(toolInput.sessionID, toolInput.callID, toolOutput.metadata)
+      if (toolInput.tool === "task") {
+        const args = toolInput.args as { task_id?: string }
+        if (args.task_id) nuwaGate.finishTurn(args.task_id)
+      }
       await outputTruncator(toolInput, toolOutput)
       trackDiagnosisArtifacts(diagnosisSnapshots, toolInput, reportDir)
     },
@@ -164,13 +221,37 @@ export async function createWittyHooks(input: PluginInput): Promise<Hooks> {
     },
 
     "experimental.session.compacting": async (compactInput, compactOutput) => {
+      nuwaGate.interrupt(compactInput.sessionID)
       await compactionPreserver?.(compactInput, compactOutput)
       if (await isDiagnosisSession(compactInput.sessionID)) {
         compactOutput.context.push(languageLockDirective(pluginConfig.output_language))
       }
     },
 
-    event: sessionNotifier,
+    event: async eventInput => {
+      const event = eventInput.event
+      if (event.type === "session.deleted") {
+        const id = event.properties.info.id
+        nuwaGate.forget(id)
+        sessionAgents.delete(id)
+        diagnosisSnapshots.delete(id)
+      } else if (event.type === "session.error") {
+        if (event.properties.sessionID) nuwaGate.interrupt(event.properties.sessionID)
+      } else if (event.type === "message.part.updated") {
+        const part = event.properties.part
+        if (part.type === "tool" && part.state.status === "error") {
+          nuwaGate.after(part.sessionID, part.callID, part.state.error, {}, true)
+          nuwaGate.toolError(part.sessionID, part.callID)
+          if (part.tool === "task" && typeof part.state.input.task_id === "string") nuwaGate.interrupt(part.state.input.task_id)
+        }
+      }
+      await sessionNotifier?.(eventInput)
+    },
+    dispose: async () => {
+      nuwaGate.clear()
+      sessionAgents.clear()
+      diagnosisSnapshots.clear()
+    },
   }
 }
 

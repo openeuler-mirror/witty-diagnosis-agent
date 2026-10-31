@@ -1,0 +1,11 @@
+{
+  "version": "1.1.0",
+  "REMOUNT": [
+    {"program": "umount", "args": ["{volume}"]},
+    {"program": "mount", "args": ["-t", "{fstype}", "-o", "{options}", "{volume}", "{mount_point}"]}
+  ],
+  "POWER_STANDBY_SLEEP": [
+    {"program": "seachest_power", "args": ["--standbyImmediate", "-d", "{device}"]},
+    {"program": "seachest_power", "args": ["--sleepImmediate", "-d", "{device}"]}
+  ]
+}
